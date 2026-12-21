@@ -166,153 +166,164 @@ fn main() {
     }
     // html structure
     let mut inside = vec![];
-    // explicit label just so i don't get confused
+    let mut text_buf = String::new();
     'evts: loop {
-        match reader.read_event_into(&mut buf) {
+        buf.clear();
+        let event = reader.read_event_into(&mut buf);
+        match event {
             Err(e) => panic!("error at {}: {:?}", reader.error_position(), e),
-            Ok(Event::Eof) => {
-                break 'evts;
-            }
-            Ok(Event::Start(e)) => {
-                let tag = e.name().as_ref().to_string();
-                let attrs = e
-                    .html_attributes()
-                    .map(|attr| attr.unwrap())
-                    .map(|attr| {
-                        (
-                            attr.key.as_ref().to_string(),
-                            attr.normalized_value(Implicit1_0).unwrap().to_string(),
-                        )
-                    })
-                    .collect::<HashMap<_, _>>();
-                inside.push(Open { tag, attrs });
-            }
-            Ok(Event::End(e)) => {
-                let tag = e.name().into_inner();
-                if tag == "p" {
-                    match state {
-                        State::None => {}
-                        State::Def => {
-                            if !def.is_empty() {
-                                entry.defs.push(def.clone());
-                            }
-                        }
-                        State::Deriv => {
-                            if !deriv.is_empty() {
-                                entry.derivs.push(deriv.clone());
-                            }
-                        }
-                    }
-                    entries.push(entry.clone());
-                    state = State::None;
-                    entry = Entry::new();
-                    def = Def::new();
-                    deriv = Deriv::new();
-                }
-                inside.pop();
-            }
-            Ok(Event::Empty(_)) => {
-                match state {
-                    // <br/> time whee
-                    State::None => {}
-                    State::Def => {
-                        entry.defs.push(def.clone());
-                        def = Def::new();
-                    }
-                    State::Deriv => {
-                        entry.derivs.push(deriv.clone());
-                        deriv = Deriv::new();
-                    }
-                }
-            }
             Ok(Event::Text(e)) => {
-                let text = e.into_inner().into_owned();
-                if state == State::None && text.trim().is_empty() {
-                    continue 'evts;
-                }
-                let parent = inside.last();
-                assert!(parent.is_some(), "text {text:?} not inside any element");
-                let parent = parent.unwrap();
-                match (parent.tag.as_str(), parent.attrs.clone()) {
-                    ("a", _) => {
-                        entry.head = text;
-                    }
-                    ("b", _) => {
-                        if state == State::None {
-                            // some equivalent furdjifoa mention each other in
-                            // the <b> but after the
-                            // <a> containing their `head`
-                            continue;
+                text_buf.push_str(e.as_ref());
+            }
+            Ok(Event::GeneralRef(e)) => {
+                text_buf.push('&');
+                text_buf.push_str(e.as_ref());
+                text_buf.push(';');
+            }
+            Ok(event) => {
+                let text = std::mem::take(&mut text_buf);
+                if !(text.is_empty() || state == State::None && text.trim().is_empty()) {
+                    let parent = inside.last();
+                    assert!(parent.is_some(), "text {text:?} not inside any element");
+                    let parent: &Open = parent.unwrap();
+                    match (parent.tag.as_str(), parent.attrs.clone()) {
+                        ("a", _) => {
+                            entry.head = text;
                         }
-                        assert_eq!(state, State::Deriv, r#"should be in the "used in" part"#);
-                        deriv.head = deëntity(&text);
-                    }
-                    ("p", _) => {
-                        if text.starts_with("&nbsp;") {
-                            // miscellaneous word stuff that is not guaranteed
-                            // to be structured, but usually has shape/author/
-                            // date that kinda stuff
-                        } else if let Some(content) = text.strip_prefix("\n&nbsp;&nbsp;&nbsp;") {
-                            if content.is_empty() {
-                                // <b>
-                                state = State::Deriv;
-                            } else {
-                                if content.starts_with('U') {
+                        ("b", _) => {
+                            if state != State::None {
+                                assert_eq!(
+                                    state,
+                                    State::Deriv,
+                                    r#"should be in the "used in" part"#
+                                );
+                                deriv.head = deëntity(&text);
+                            }
+                        }
+                        ("p", _) => {
+                            let mut skip_frame = false;
+                            if text.starts_with("&nbsp;") {
+                                // miscellaneous word stuff that is not
+                                // guaranteed to be structured, but usually has
+                                // shape/author/ date that kinda stuff
+                            } else if let Some(content) = text.strip_prefix("\n&nbsp;&nbsp;&nbsp;")
+                            {
+                                if content.is_empty() {
+                                    // <b>
+                                    state = State::Deriv;
+                                } else if content.starts_with('U') {
                                     state = State::Def;
                                     entry.used_in = content[9 ..]
                                         .split("; ")
                                         .map(std::string::ToString::to_string)
                                         .collect_vec();
-                                    continue 'evts;
-                                }
-                                if content.starts_with('(') {
+                                    skip_frame = true;
+                                } else if content.starts_with('(') {
                                     state = State::Def;
                                     let pos = &content[1 .. content.find(')').unwrap()];
                                     let rest = &content[content.find(") ").unwrap() + 2 ..];
                                     append!(state; pos, pos; body, rest);
                                 }
-                            }
-                        } else if state == State::Deriv
-                            && deriv.pos.is_empty()
-                            && text.starts_with(" (")
-                        {
-                            let pos = &text[2 .. text.find(") ").unwrap()];
-                            let rest = &text[text.find(") ").unwrap() + 2 ..];
-                            append!(state; pos, pos; body, rest);
-                        } else {
-                            append!(state; body, &text);
-                        }
-                        let frame =
-                            FRAME.captures(&text).map_or("[]", |fr| fr.get(0).unwrap().as_str());
-                        let frame = &frame[1 .. frame.len() - 1];
-                        if !frame.is_empty() && state == State::Def {
-                            def.body = def.body[.. def.body.len() - frame.len() - 2].to_string();
-                        }
-                    }
-                    ("em", attrs) => match attrs["class"].as_str() {
-                        "key" => {
-                            append!(state; body, &text);
-                        }
-                        "origin" => {
-                            if text.starts_with("&lt;") {
-                                assert!(
-                                    text.ends_with("&gt;"),
-                                    "etymology should end with `&gt;` but does not:\n{text}"
-                                );
-                                entry.etym = deëntity(
-                                    &text[4 .. text.len() - 4].to_string().replace("&nbsp;", ""),
-                                );
+                            } else if state == State::Deriv
+                                && deriv.pos.is_empty()
+                                && text.starts_with(" (")
+                            {
+                                let pos = &text[2 .. text.find(") ").unwrap()];
+                                let rest = &text[text.find(") ").unwrap() + 2 ..];
+                                append!(state; pos, pos; body, rest);
                             } else {
-                                entry.djifoa =
-                                    text.split(' ').map(std::string::ToString::to_string).collect();
+                                append!(state; body, &text);
+                            }
+                            if !skip_frame {
+                                let frame = FRAME
+                                    .captures(&text)
+                                    .map_or("[]", |fr| fr.get(0).unwrap().as_str());
+                                let frame = &frame[1 .. frame.len() - 1];
+                                if !frame.is_empty() && state == State::Def {
+                                    def.body =
+                                        def.body[.. def.body.len() - frame.len() - 2].to_string();
+                                }
                             }
                         }
-                        c => panic!("found an em with class {c}"),
+                        ("em", attrs) => match attrs["class"].as_str() {
+                            "key" => {
+                                append!(state; body, &text);
+                            }
+                            "origin" => {
+                                if text.starts_with("&lt;") {
+                                    assert!(
+                                        text.ends_with("&gt;"),
+                                        "etymology should end with `&gt;` but does not:\n{text}"
+                                    );
+                                    entry.etym =
+                                        deëntity(&text[4 .. text.len() - 4].replace("&nbsp;", ""));
+                                } else {
+                                    entry.djifoa = text
+                                        .split(' ')
+                                        .map(std::string::ToString::to_string)
+                                        .collect();
+                                }
+                            }
+                            c => panic!("found an em with class {c}"),
+                        },
+                        _ => {}
+                    }
+                }
+                match event {
+                    Event::Eof => break 'evts,
+                    Event::Start(e) => {
+                        let tag = e.name().as_ref().to_string();
+                        let attrs = e
+                            .html_attributes()
+                            .map(|attr| attr.unwrap())
+                            .map(|attr| {
+                                (
+                                    attr.key.as_ref().to_string(),
+                                    attr.normalized_value(Implicit1_0).unwrap().to_string(),
+                                )
+                            })
+                            .collect::<HashMap<_, _>>();
+                        inside.push(Open { tag, attrs });
+                    }
+                    Event::End(e) => {
+                        let tag = e.name().into_inner();
+                        if tag == "p" {
+                            match state {
+                                State::None => {}
+                                State::Def => {
+                                    if !def.is_empty() {
+                                        entry.defs.push(def.clone());
+                                    }
+                                }
+                                State::Deriv => {
+                                    if !deriv.is_empty() {
+                                        entry.derivs.push(deriv.clone());
+                                    }
+                                }
+                            }
+                            entries.push(entry.clone());
+                            state = State::None;
+                            entry = Entry::new();
+                            def = Def::new();
+                            deriv = Deriv::new();
+                        }
+                        inside.pop();
+                    }
+                    Event::Empty(_) => match state {
+                        // <br/> time whee
+                        State::None => {}
+                        State::Def => {
+                            entry.defs.push(def.clone());
+                            def = Def::new();
+                        }
+                        State::Deriv => {
+                            entry.derivs.push(deriv.clone());
+                            deriv = Deriv::new();
+                        }
                     },
                     _ => {}
                 }
             }
-            Ok(_) => {}
         }
     }
     println!("writing");
